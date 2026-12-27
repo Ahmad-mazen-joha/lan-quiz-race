@@ -5,6 +5,12 @@ import {
   getQuestionAtOrder,
   type CorrectOption,
 } from "@/lib/db";
+import {
+  advanceAfterAnswer,
+  advanceExpiredProgress,
+  ensureProgress,
+  finishSessionIfAllPlayersDone,
+} from "@/lib/progress";
 
 export const dynamic = "force-dynamic";
 
@@ -50,6 +56,7 @@ export async function POST(request: NextRequest) {
   }
 
   const session = getCurrentSession();
+  const now = Date.now();
 
   const player = db
     .prepare("SELECT id, session_id FROM players WHERE id = ?")
@@ -61,6 +68,17 @@ export async function POST(request: NextRequest) {
     );
   }
 
+  // Idempotent retry: the answer was already stored (possibly for a question
+  // the player has since moved past) — acknowledge it without re-scoring.
+  const existing = db
+    .prepare(
+      "SELECT id FROM answers WHERE session_id = ? AND player_id = ? AND question_id = ?",
+    )
+    .get(session.id, playerId, questionId) as { id: number } | undefined;
+  if (existing) {
+    return NextResponse.json({ accepted: true, already_answered: true });
+  }
+
   if (session.status !== "active" || session.question_started_at === null) {
     return NextResponse.json(
       { error: "No active question right now", accepted: false },
@@ -68,16 +86,36 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  const activeQuestion = getQuestionAtOrder(session.current_question_index);
-  if (!activeQuestion || activeQuestion.id !== questionId) {
+  let progress = ensureProgress(
+    session.id,
+    playerId,
+    session.question_started_at,
+  );
+  progress = advanceExpiredProgress(session.id, playerId, now) ?? progress;
+
+  if (progress.finished === 1) {
     return NextResponse.json(
-      { error: "question_id is not the active question", accepted: false },
+      { error: "You have already finished all questions", accepted: false },
       { status: 409 },
     );
   }
 
+  const activeQuestion = getQuestionAtOrder(progress.question_index);
+  if (!activeQuestion || activeQuestion.id !== questionId) {
+    return NextResponse.json(
+      { error: "question_id is not your active question", accepted: false },
+      { status: 409 },
+    );
+  }
+  if (selectedOption === "D" && !activeQuestion.option_d) {
+    return NextResponse.json(
+      { error: "Option D is not available for this question", accepted: false },
+      { status: 400 },
+    );
+  }
+
   // Response time is always computed on the server and clamped to the limit.
-  const elapsed = Date.now() - session.question_started_at;
+  const elapsed = now - progress.question_started_at;
   const responseTimeMs = Math.min(
     Math.max(0, elapsed),
     activeQuestion.time_limit_sec * 1000,
@@ -99,8 +137,13 @@ export async function POST(request: NextRequest) {
       selectedOption,
       isCorrect,
       responseTimeMs,
-      Date.now(),
+      now,
     );
+
+  if (info.changes > 0) {
+    advanceAfterAnswer(session.id, playerId, now);
+    finishSessionIfAllPlayersDone(session.id);
+  }
 
   return NextResponse.json({
     accepted: true,

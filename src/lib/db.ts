@@ -13,7 +13,8 @@ export interface QuestionRow {
   option_a: string;
   option_b: string;
   option_c: string;
-  option_d: string;
+  /** null when the question only has 3 answers (A, B, C). */
+  option_d: string | null;
   correct_option: CorrectOption;
   time_limit_sec: number;
   order_index: number;
@@ -77,6 +78,47 @@ const SAMPLE_QUESTIONS: Array<
   },
 ];
 
+/**
+ * Older databases created before questions could have 3 answers used
+ * `option_d TEXT NOT NULL`. Rebuild the table so option D can be NULL.
+ */
+function migrateQuestionsOptionD(db: Database.Database): void {
+  const columns = db.prepare("PRAGMA table_info(questions)").all() as Array<{
+    name: string;
+    notnull: number;
+  }>;
+  const optionD = columns.find((column) => column.name === "option_d");
+  if (!optionD || optionD.notnull === 0) return;
+
+  db.pragma("foreign_keys = OFF");
+  try {
+    db.transaction(() => {
+      db.exec(`
+        CREATE TABLE questions_new (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          prompt TEXT NOT NULL,
+          option_a TEXT NOT NULL,
+          option_b TEXT NOT NULL,
+          option_c TEXT NOT NULL,
+          option_d TEXT,
+          correct_option TEXT NOT NULL CHECK (correct_option IN ('A', 'B', 'C', 'D')),
+          time_limit_sec INTEGER NOT NULL DEFAULT 15,
+          order_index INTEGER NOT NULL DEFAULT 0,
+          CHECK (correct_option != 'D' OR (option_d IS NOT NULL AND trim(option_d) != ''))
+        );
+        INSERT INTO questions_new
+          (id, prompt, option_a, option_b, option_c, option_d, correct_option, time_limit_sec, order_index)
+        SELECT id, prompt, option_a, option_b, option_c, option_d, correct_option, time_limit_sec, order_index
+        FROM questions;
+        DROP TABLE questions;
+        ALTER TABLE questions_new RENAME TO questions;
+      `);
+    })();
+  } finally {
+    db.pragma("foreign_keys = ON");
+  }
+}
+
 function createDatabase(): Database.Database {
   const dataDir = path.join(process.cwd(), "data");
   fs.mkdirSync(dataDir, { recursive: true });
@@ -95,10 +137,11 @@ function createDatabase(): Database.Database {
       option_a TEXT NOT NULL,
       option_b TEXT NOT NULL,
       option_c TEXT NOT NULL,
-      option_d TEXT NOT NULL,
+      option_d TEXT,
       correct_option TEXT NOT NULL CHECK (correct_option IN ('A', 'B', 'C', 'D')),
       time_limit_sec INTEGER NOT NULL DEFAULT 15,
-      order_index INTEGER NOT NULL DEFAULT 0
+      order_index INTEGER NOT NULL DEFAULT 0,
+      CHECK (correct_option != 'D' OR (option_d IS NOT NULL AND trim(option_d) != ''))
     );
 
     CREATE TABLE IF NOT EXISTS sessions (
@@ -128,9 +171,20 @@ function createDatabase(): Database.Database {
       UNIQUE (session_id, player_id, question_id)
     );
 
+    CREATE TABLE IF NOT EXISTS player_progress (
+      player_id TEXT PRIMARY KEY REFERENCES players(id) ON DELETE CASCADE,
+      session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+      question_index INTEGER NOT NULL DEFAULT 0,
+      question_started_at INTEGER NOT NULL,
+      finished INTEGER NOT NULL DEFAULT 0 CHECK (finished IN (0, 1))
+    );
+
     CREATE INDEX IF NOT EXISTS idx_players_session ON players(session_id);
     CREATE INDEX IF NOT EXISTS idx_answers_session ON answers(session_id);
+    CREATE INDEX IF NOT EXISTS idx_player_progress_session ON player_progress(session_id);
   `);
+
+  migrateQuestionsOptionD(db);
 
   // Seed sample questions only when the questions table is empty.
   const questionCount = (

@@ -23,7 +23,7 @@ interface PublicQuestion {
   option_a: string;
   option_b: string;
   option_c: string;
-  option_d: string;
+  option_d: string | null;
   time_limit_sec: number;
   order_index: number;
 }
@@ -41,6 +41,9 @@ interface StatePayload {
   joined_players: number;
   join_url?: string;
   player_answered?: boolean;
+  player_question_index?: number | null;
+  active_question_started_at?: number | null;
+  player_finished?: boolean;
 }
 
 interface Player {
@@ -67,7 +70,6 @@ const STORAGE_KEYS = {
 } as const;
 
 const POLL_INTERVAL_MS = 1500;
-const OPTION_ORDER: Option[] = ["A", "B", "C", "D"];
 
 const OPTION_STYLES: Record<
   Option,
@@ -123,8 +125,14 @@ function getOptionText(question: PublicQuestion, option: Option): string {
     case "C":
       return question.option_c;
     case "D":
-      return question.option_d;
+      return question.option_d ?? "";
   }
+}
+
+function getAvailableOptions(question: PublicQuestion): Option[] {
+  return question.option_d && question.option_d.trim()
+    ? ["A", "B", "C", "D"]
+    : ["A", "B", "C"];
 }
 
 function readStoredPlayer(): Player | null {
@@ -544,6 +552,7 @@ function QuestionScreen({
   deadline,
   playerId,
   initialAnswered,
+  onAnswered,
 }: {
   question: PublicQuestion;
   questionNumber: number;
@@ -551,6 +560,7 @@ function QuestionScreen({
   deadline: number;
   playerId: string;
   initialAnswered: boolean;
+  onAnswered?: () => void;
 }) {
   const [selected, setSelected] = useState<Option | null>(null);
   const [pendingOption, setPendingOption] = useState<Option | null>(null);
@@ -603,6 +613,7 @@ function QuestionScreen({
           answeredRef.current = true;
           setAcked(true);
           setPendingOption(null);
+          onAnswered?.();
         } else if (res.status >= 400 && res.status < 500) {
           // Question already moved on (409) or player was replaced (404).
           // Stop retrying; the next state poll resyncs the screen.
@@ -616,7 +627,7 @@ function QuestionScreen({
         inFlightRef.current = false;
       }
     },
-    [playerId, question.id],
+    [playerId, question.id, onAnswered],
   );
 
   // Retry a pending answer until the server acknowledges it or the question
@@ -704,7 +715,7 @@ function QuestionScreen({
 
         {/* Options */}
         <div className="mt-4 grid gap-3">
-          {OPTION_ORDER.map((option, index) => {
+          {getAvailableOptions(question).map((option, index) => {
             const isSelected = selected === option;
             const dimmed = locked && !isSelected;
             const styles = OPTION_STYLES[option];
@@ -872,6 +883,7 @@ export default function Home() {
 
   const playerRef = useRef<Player | null>(null);
   const rejoiningRef = useRef(false);
+  const bumpPoll = useCallback(() => setPollTick((tick) => tick + 1), []);
 
   useEffect(() => {
     playerRef.current = player;
@@ -966,7 +978,8 @@ export default function Home() {
     const applyState = (data: StatePayload) => {
       setState(data);
       const question = data.active_question;
-      const startedAt = data.session.question_started_at;
+      const startedAt =
+        data.active_question_started_at ?? data.session.question_started_at;
       if (data.session.status === "active" && question && startedAt !== null) {
         // Convert the server-clock deadline into a local-clock deadline.
         const remaining =
@@ -1067,6 +1080,8 @@ export default function Home() {
     screen = "lobby";
   } else if (state.session.status === "finished") {
     screen = "finished";
+  } else if (state.player_finished) {
+    screen = "finished";
   } else if (state.active_question) {
     screen = "question";
   } else {
@@ -1113,16 +1128,23 @@ export default function Home() {
         {screen === "question" && player && state && activeQuestion && deadline !== null && (
           <QuestionScreen
             key={`${player.id}:${activeQuestion.id}:${
-              state.session.question_started_at ?? 0
+              state.active_question_started_at ??
+              state.session.question_started_at ??
+              0
             }`}
             question={activeQuestion}
             questionNumber={
-              Math.min(state.session.current_question_index + 1, Math.max(1, state.total_questions))
+              Math.min(
+                (state.player_question_index ??
+                  state.session.current_question_index) + 1,
+                Math.max(1, state.total_questions),
+              )
             }
             totalQuestions={Math.max(1, state.total_questions)}
             deadline={deadline}
             playerId={player.id}
             initialAnswered={Boolean(state.player_answered)}
+            onAnswered={bumpPoll}
           />
         )}
 

@@ -6,6 +6,11 @@ import {
   toPublicQuestion,
   type SessionRow,
 } from "@/lib/db";
+import {
+  markSessionProgressFinished,
+  resetProgressForSession,
+} from "@/lib/progress";
+import { requireAdmin } from "@/lib/admin-auth";
 
 export const dynamic = "force-dynamic";
 
@@ -36,6 +41,9 @@ function sessionResponse(session: SessionRow, status = 200) {
 }
 
 export async function POST(request: NextRequest) {
+  const denied = await requireAdmin();
+  if (denied) return denied;
+
   let body: unknown;
   try {
     body = await request.json();
@@ -74,16 +82,12 @@ export async function POST(request: NextRequest) {
   }
 
   if (action === "start") {
-    // Starting a question (re)sets its timer. Restart from the first
-    // question if the previous session had finished.
-    const index =
-      session.status === "finished" ||
-      session.current_question_index >= total
-        ? 0
-        : Math.max(0, session.current_question_index);
+    // Self-paced race: every player starts at question 1 with their own timer,
+    // then advances automatically after answering (or timing out).
     db.prepare(
-      "UPDATE sessions SET status = 'active', current_question_index = ?, question_started_at = ? WHERE id = ?",
-    ).run(index, now, session.id);
+      "UPDATE sessions SET status = 'active', current_question_index = 0, question_started_at = ? WHERE id = ?",
+    ).run(now, session.id);
+    resetProgressForSession(session.id, now);
   } else if (action === "next") {
     const nextIndex =
       session.status === "lobby"
@@ -103,6 +107,7 @@ export async function POST(request: NextRequest) {
     db.prepare(
       "UPDATE sessions SET status = 'finished', question_started_at = NULL WHERE id = ?",
     ).run(session.id);
+    markSessionProgressFinished(session.id);
   }
 
   session = db

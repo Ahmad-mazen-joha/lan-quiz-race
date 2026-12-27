@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { randomUUID } from "node:crypto";
 import { db, getCurrentSession } from "@/lib/db";
+import { ensureProgress } from "@/lib/progress";
 
 export const dynamic = "force-dynamic";
 
@@ -33,9 +34,16 @@ export async function POST(request: NextRequest) {
 
   const session = getCurrentSession();
   const playerId = randomUUID();
+  const now = Date.now();
   db.prepare(
     "INSERT INTO players (id, session_id, name, joined_at) VALUES (?, ?, ?, ?)",
-  ).run(playerId, session.id, name, Date.now());
+  ).run(playerId, session.id, name, now);
+
+  // Joining mid-race: start this player at the first question with a fresh
+  // timer. Lobby players get their progress row when the host starts the race.
+  if (session.status === "active") {
+    ensureProgress(session.id, playerId, now);
+  }
 
   return NextResponse.json({
     player_id: playerId,

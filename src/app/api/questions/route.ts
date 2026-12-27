@@ -6,17 +6,38 @@ import {
   type CorrectOption,
   type QuestionRow,
 } from "@/lib/db";
+import { requireAdmin } from "@/lib/admin-auth";
 
 export const dynamic = "force-dynamic";
 
 const OPTIONS: CorrectOption[] = ["A", "B", "C", "D"];
-const OPTION_FIELDS = ["option_a", "option_b", "option_c", "option_d"] as const;
-const TEXT_FIELDS = ["prompt", ...OPTION_FIELDS] as const;
+const TEXT_FIELDS = [
+  "prompt",
+  "option_a",
+  "option_b",
+  "option_c",
+] as const;
 
 type TextField = (typeof TEXT_FIELDS)[number];
 
 function isOption(value: unknown): value is CorrectOption {
   return typeof value === "string" && OPTIONS.includes(value as CorrectOption);
+}
+
+/** option_d is optional: null/empty means the question has only A, B, C. */
+function parseOptionD(
+  value: unknown,
+): { ok: true; value: string | null } | { ok: false; error: string } {
+  if (value === undefined || value === null) return { ok: true, value: null };
+  if (typeof value !== "string") {
+    return { ok: false, error: "option_d must be a string or null" };
+  }
+  const trimmed = value.trim();
+  return { ok: true, value: trimmed ? trimmed : null };
+}
+
+function optionExists(option: CorrectOption, optionD: string | null): boolean {
+  return option !== "D" || optionD !== null;
 }
 
 function parseTimeLimit(value: unknown): number | null {
@@ -28,10 +49,16 @@ function parseTimeLimit(value: unknown): number | null {
 }
 
 export async function GET() {
+  const denied = await requireAdmin();
+  if (denied) return denied;
+
   return NextResponse.json({ questions: getQuestions() });
 }
 
 export async function POST(request: NextRequest) {
+  const denied = await requireAdmin();
+  if (denied) return denied;
+
   let body: unknown;
   try {
     body = await request.json();
@@ -58,6 +85,17 @@ export async function POST(request: NextRequest) {
   if (!isOption(correct)) {
     return NextResponse.json(
       { error: "correct_option must be one of A, B, C, D" },
+      { status: 400 },
+    );
+  }
+  const optionDResult = parseOptionD(data.option_d);
+  if (!optionDResult.ok) {
+    return NextResponse.json({ error: optionDResult.error }, { status: 400 });
+  }
+  const optionD = optionDResult.value;
+  if (!optionExists(correct, optionD)) {
+    return NextResponse.json(
+      { error: "correct_option D requires a non-empty option_d" },
       { status: 400 },
     );
   }
@@ -102,7 +140,7 @@ export async function POST(request: NextRequest) {
       (data.option_a as string).trim(),
       (data.option_b as string).trim(),
       (data.option_c as string).trim(),
-      (data.option_d as string).trim(),
+      optionD,
       correct,
       timeLimit,
       orderIndex,
@@ -114,6 +152,9 @@ export async function POST(request: NextRequest) {
 }
 
 export async function PATCH(request: NextRequest) {
+  const denied = await requireAdmin();
+  if (denied) return denied;
+
   let body: unknown;
   try {
     body = await request.json();
@@ -184,7 +225,7 @@ export async function PATCH(request: NextRequest) {
   }
 
   const updates: string[] = [];
-  const values: Array<string | number> = [];
+  const values: Array<string | number | null> = [];
 
   for (const field of TEXT_FIELDS) {
     if (data[field] === undefined) continue;
@@ -198,6 +239,7 @@ export async function PATCH(request: NextRequest) {
     values.push((data[field] as string).trim());
   }
 
+  let nextCorrect: CorrectOption = existing.correct_option;
   if (data.correct_option !== undefined) {
     const correct =
       typeof data.correct_option === "string"
@@ -209,8 +251,27 @@ export async function PATCH(request: NextRequest) {
         { status: 400 },
       );
     }
+    nextCorrect = correct;
     updates.push("correct_option = ?");
     values.push(correct);
+  }
+
+  let nextOptionD: string | null = existing.option_d ?? null;
+  if (data.option_d !== undefined) {
+    const optionDResult = parseOptionD(data.option_d);
+    if (!optionDResult.ok) {
+      return NextResponse.json({ error: optionDResult.error }, { status: 400 });
+    }
+    nextOptionD = optionDResult.value;
+    updates.push("option_d = ?");
+    values.push(nextOptionD);
+  }
+
+  if (!optionExists(nextCorrect, nextOptionD)) {
+    return NextResponse.json(
+      { error: "correct_option D requires a non-empty option_d" },
+      { status: 400 },
+    );
   }
 
   if (data.time_limit_sec !== undefined) {
@@ -254,6 +315,9 @@ export async function PATCH(request: NextRequest) {
 }
 
 export async function DELETE(request: NextRequest) {
+  const denied = await requireAdmin();
+  if (denied) return denied;
+
   let idValue: unknown = request.nextUrl.searchParams.get("id");
 
   if (idValue === null) {
